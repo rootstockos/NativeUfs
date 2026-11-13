@@ -2078,6 +2078,10 @@ static bool mediaWithUuidExists (const char *uuid, NativeUfsBlock *window)
 // verified VirtIO driver authorizes each volume against the owner policy; this
 // UFS bring-up build accepts only the explicit native-ufs-allow-unverified
 // mode and resolves the published SystemOS volume by its APFS UUID.
+// asteroids: the source storage build (NATIVE_UFS_SOURCE_API, iOS 27) links the
+// policy-authenticated versions from the board's SourceRootBinding.cpp, as
+// upstream ShengUfs no longer defines them; these serve iPadOS 17 only.
+#if !(defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API)
 extern "C" int native_verified_block_root_authorized (dev_t device)
 {
   (void) device;
@@ -2140,6 +2144,7 @@ extern "C" int native_verified_block_volume_device (const char *uuid, dev_t *dev
   }
   return 0;
 }
+#endif
 
 static void captureMissingMedia (const char *uuid)
 {
