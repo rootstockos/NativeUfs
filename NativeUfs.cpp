@@ -356,15 +356,23 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
   uint64_t *l1 = nullptr;
   uint64_t pa = 0;
   if (place && !(place & 4095)) {
+    // The SMMU's 4 KiB granule needs only 4 KiB alignment; on a 16 KiB kernel IOKit maps the enclosing CPU pages.
     IODeviceMemory *range = IODeviceMemory::withRange (place, bytes);
     placedMap = range ? range->map (kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (range) range->release ();
     if (placedMap) {l1 = reinterpret_cast<uint64_t *> (placedMap->getVirtualAddress ()); pa = place;}
   } else {
+    // Whole CPU pages (16 KiB kernels: the table must not share a page with other kernel data), physically contiguous because
+    // every table below is addressed as pa + n * 4096.
     tables = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-      static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
-    if (tables) {l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ()); pa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);}
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), round_page (bytes), PAGE_SIZE);
+    IOByteCount contiguous = 0;
+    if (tables) {l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ()); pa = tables->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);}
+    if (tables && (!l1 || !pa || (pa & 4095) || contiguous < bytes)) {
+      tables->release ();
+      tables = nullptr; l1 = nullptr; pa = 0;
+    }
   }
   gDpuLock = IOLockAlloc ();
   if (!l1 || !pa || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
@@ -1225,21 +1233,24 @@ static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
   }
   return true;
 }
+// Whole CPU pages, CPU-page aligned: on a 16 KiB kernel a smaller contiguous request is served from a kalloc zone (IOKernelAllocate-
+// WithPhysicalRestrict only takes the contiguous path above one page), which may share its page with other data or straddle pages.
 static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits cache, bool wide, uint8_t **virt, uint64_t *phys)
 {
+  const vm_size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, allocBytes, PAGE_SIZE);
   if (!dma) return nullptr;
   IOByteCount contiguous = 0;
   *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
   *phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
-  if (!*virt || !*phys || (*phys & 4095) || contiguous < bytes || !hostReachable (*phys, bytes, wide)) {
+  if (!*virt || !*phys || (*phys & (PAGE_SIZE - 1)) || contiguous < allocBytes || !hostReachable (*phys, allocBytes, wide)) {
     dma->release ();
     return nullptr;
   }
-  bzero (*virt, bytes);
-  cacheCivac (*virt, bytes);
+  bzero (*virt, allocBytes);
+  cacheCivac (*virt, allocBytes);
   return dma;
 }
 static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
@@ -1310,17 +1321,19 @@ static bool hostBringUp (const char **why)
   for (unsigned attempt = 0; attempt < 3 && !gHost.virt; ++attempt) {
     const uint32_t bytes = sizes[attempt];
     if (counts[attempt] > slots && counts[attempt] > 1) continue;
+    // Whole CPU pages, CPU-page aligned (16 KiB kernels); gHost.dmaBytes stays the layout size the slot geometry is chosen by.
+    const vm_size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));
     IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
       static_cast<IOOptionBits> (kIOMemoryMapperNone),
-      bytes, 4096);
+      allocBytes, PAGE_SIZE);
     if (!dma) continue;
     uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
     IOByteCount contiguous = 0;
     uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
     gRootDiagnostic.dma = phys;
     gRootDiagnostic.contiguous = contiguous;
-    if (!virt || !phys || (phys & 4095) || contiguous < bytes || (!wide && phys + bytes > 0x100000000ULL)) {
+    if (!virt || !phys || (phys & (PAGE_SIZE - 1)) || contiguous < allocBytes || (!wide && phys + allocBytes > 0x100000000ULL)) {
       dma->release ();
       continue;
     }
@@ -1372,7 +1385,7 @@ static bool hostBringUp (const char **why)
     }
     IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-      static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), round_page (8192), PAGE_SIZE);   // L1 + L2 (4 KiB granule) in whole CPU pages
     // XNU splits IOBufferMemoryDescriptor into <= MAX_UPL_SIZE_BYTES (64 MiB) ioPLBlock UPLs,
     // so a single getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) caps segLen at 64 MiB even
     // when the entire allocation is physically contiguous. Walk every segment up to allocBytes
@@ -2472,11 +2485,12 @@ bool NativeUfsBlock::configureVerification ()
   }
   gRootDiagnostic.stage = "policy storage";
   vm_size_t tableBytes = round_page (static_cast<vm_size_t> (manifestBytes));
-  if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - 4096) {
+  if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - PAGE_SIZE) {
     gRootDiagnostic.stage = "policy size overflow";
     return false;
   }
-  verifiedStorageBytes = tableBytes + 4096;
+  // The key gets a CPU page of its own (16 KiB kernels: kmem_alloc and mach_vm_protect take whole pages).
+  verifiedStorageBytes = tableBytes + PAGE_SIZE;
   gRootDiagnostic.stage = "policy allocation";
   if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,
                   static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
